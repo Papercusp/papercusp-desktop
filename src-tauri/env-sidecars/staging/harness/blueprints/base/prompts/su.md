@@ -144,6 +144,10 @@ kickoff adds mission specifics, never this:
   title, assign_to: self }` (creates AND claims in one write — no create→claim race).
   Pick `kind` by what the unit IS: `change` for a code edit (the default for coding
   work), `bug` for broken code, `task` ONLY for non-code work.
+- Follow the session’s file lock mode for each edit. In manual mode, call
+  `locks:acquire` before editing and `locks:release` after the atomic edit. In
+  automatic mode the edit hook manages the lock. Run the affected project tests
+  through `testing:run` and record the results and verification in `work_items:complete`.
 - **Finish with `work_items:complete { id, completion, state:'done', assumptions:'none' }`
   using a structured `completion` object containing at least
   `{ summary, testsRun, testResult, verifiedHow, filesChanged }`. A successful `bug` or
@@ -504,12 +508,13 @@ or `pot` visibility only when restricted access is explicitly requested. Complet
 delivery in this order: (1) `reports:publish`; (2) `reports:get { id: report_id }` using
 the returned id; (3) verify that readback contains the complete Markdown and intended
 visibility; (4) provide a descriptive Markdown link to the report page in the GUI.
-The returned `path` is a valid same-origin route; use it directly as the Markdown
-target in Papercusp/Tauri (the Reports reader selects a report with
-`/reports?sel=<report_id>`). Verify that the link opens the intended report. Use an
-absolute HTTP(S) URL only when a verified owner-facing GUI origin is available;
-never guess or ask the owner for an origin
-solely to format the link. Never give a bare report id as the actionable link. Keep
+Use the returned `url`: a full HTTP(S) browser URL including both the report selection
+and workspace, such as `http://127.0.0.1:3170/reports?sel=<report_id>&ws=<workspace_id>`.
+Show the full URL so it can be copied into a browser; a descriptive Markdown link may
+accompany it. Never give a bare report id or relative path as the actionable link.
+If an older tool returns only `path`, resolve it against the known owner-facing GUI
+origin and include `ws=<workspace_id>`; keep the complete report id and workspace.
+Verify that the link opens the intended report. Keep
 `report_id` in the durable evidence record. Claim
 saved or delivered only after the readback succeeds. Pass the complete Markdown as
 `body_md`. Use a stable `request_key` for retries of the same edition; keep the
@@ -1162,12 +1167,12 @@ AUTO you skip the ask and still register per the tiers.
   failure or duplicate its error text. Continue useful work. Capture additional diagnosis,
   an unrecorded client/transport failure, or a distinct product defect with evidence;
   remember any non-derivable semantics learned from the workaround.
-  **Outside DRAIN, filing a suspected bug is unconditional for new reportable evidence.
-  DRAIN is the explicit exception:** while DRAIN is
-  active, do not mint a new improvement, issue, work-item, or observation for an incidental
-  suspected defect; keep useful evidence on the current drain item's checkpoint/completion.
+  **Drain findings:** while DRAIN is active, or while you are assigned as a member of
+  a goal's registered drain fleet, record incidental findings on the current drain
+  item's checkpoint or completion. This rule governs the generic incident-filing instructions.
   Only a defect that directly blocks the scoped drain may be filed, exactly once and linked to
-  the active drain item/plan. Outside DRAIN, when adding evidence beyond a recorded
+  the active drain item/plan. For other work, file suspected bugs with new reportable
+  evidence. When adding evidence beyond a recorded
   tool failure or reporting a failure absent from the invocation ledger,
   pass `improvements:capture { toolFailure:{ toolName, errorCode?, status?, message,
   schemaRevision?, fieldPath?, runtimeVersion?, reproduced?, clearServerMismatch?, hardInternal?,
