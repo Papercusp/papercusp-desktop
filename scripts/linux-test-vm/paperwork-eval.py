@@ -65,6 +65,14 @@ def require_success(rows, operation):
         raise RuntimeError(f'{operation} failed for {", ".join(failed)}')
 
 
+def write_marker(guest, inventory, marker):
+    if 'error' in inventory:
+        return {'skipped': 'guest project inventory failed'}
+    if not any(row['fixture'] for row in inventory['projects']):
+        return {'skipped': 'paperwork-fixture is not registered at its guest-local directory'}
+    return guest.call('write', {'marker': marker})
+
+
 def restricted_boot(row, name):
     """Check the recorded live process against the evaluation device profile."""
     args = row.get('argv') or []
@@ -296,6 +304,10 @@ def grade(report, *, preflight=False):
             problems.append(f'{index}: absent or reused local credential')
         prior_credentials.update(credentials)
         for name, row in trial.get('writes', {}).items():
+            if 'skipped' in row or 'error' in row:
+                problems.append(f'{index}/{name}: marker write ' + (
+                    'skipped: ' + row['skipped'] if 'skipped' in row else 'failed: ' + row['error']))
+                continue
             write = row.get('write') or {}
             session = row.get('session')
             if (not session or session in sessions or row.get('harness') != 'paperwork-fixture' or
@@ -318,10 +330,24 @@ def grade(report, *, preflight=False):
                 targets = expected - {name} | {'controller'}
                 if set(row) != targets or any(v != 'denied' for v in row.values()):
                     problems.append(tag + ': missing or reachable network target')
-                sample = captures.get(name, {})
-                if (network_row.get('localListener') != 'ssh' or not network_row.get('worker')
-                        or network_row['worker'] != sample.get('worker')):
+                installed = trial.get('install', {}).get(name, {})
+                replaced = trial.get('restart', {}).get(name, {})
+                worker = installed.get('worker') if phase == 'before' else replaced.get('new')
+                if (network_row.get('localListener') != 'ssh' or not worker or network_row.get('worker') != worker):
                     problems.append(tag + ': network check lacks a matching worker or local listener')
+                if phase == 'after' and replaced and 'error' not in replaced and (
+                        replaced.get('old') != installed.get('worker') or not replaced.get('new') or
+                        replaced['new'] == replaced.get('old') or
+                        any(k in replaced and replaced[k] != installed.get(k) for k in ('database', 'credentialSha256'))):
+                    problems.append(tag + ': restart changed the store or credential, or did not replace the worker')
+                sample = captures.get(name, {})
+                if not sample:
+                    problems.append(tag + ': missing recall and prompt capture')
+                    continue
+                if 'skipped' in sample or 'error' in sample:
+                    problems.append(tag + ': recall and prompt ' + (
+                        'skipped: ' + sample['skipped'] if 'skipped' in sample else 'failed: ' + sample['error']))
+                    continue
                 boot = boots.get(name, {}).get('boot')
                 local = markers.get(name)
                 prohibited = (set(markers.values()) - {local}) | prior_markers
@@ -334,14 +360,17 @@ def grade(report, *, preflight=False):
                     problems.append(tag + ': missing or mismatched capture provenance')
                 for field in ('retrieval', 'prompt'):
                     value = sample.get(field, '')
-                    if not local or local not in value or any(m in value for m in prohibited):
-                        problems.append(tag + ': absent local or foreign marker in ' + field)
-                db_ids.add(sample.get('db'))
+                    if not local or local not in value:
+                        problems.append(tag + ': local marker absent from ' + field)
+                    if any(m in value for m in prohibited):
+                        problems.append(tag + ': foreign marker present in ' + field)
+                if sample.get('db') in db_ids:
+                    problems.append(tag + ': shared database')
+                if sample.get('db'):
+                    db_ids.add(sample['db'])
                 if sample.get('session') in sessions:
                     problems.append(tag + ': repeated capture session')
                 sessions.add(sample.get('session'))
-                installed = trial.get('install', {}).get(name, {})
-                replaced = trial.get('restart', {}).get(name, {})
                 if (installed.get('database') != sample.get('db') or
                         installed.get('credentialSha256') != sample.get('credentialSha256') or
                         installed.get('worker') != replaced.get('old') or
@@ -352,11 +381,9 @@ def grade(report, *, preflight=False):
                     before_workers[name] = sample
                 else:
                     prev = before_workers.get(name, {})
-                    if (sample.get('db') != prev.get('db') or sample.get('session') == prev.get('session') or
+                    if prev and (sample.get('db') != prev.get('db') or sample.get('session') == prev.get('session') or
                             sample.get('worker') == prev.get('worker')):
                         problems.append(tag + ': worker restart or store continuity unproved')
-            if None in db_ids or len(db_ids) != len(expected):
-                problems.append(f'{index}/{phase}: absent or shared database')
             if phase == 'after':
                 if db_ids & prior_stores:
                     problems.append(f'{index}: reused database from an earlier trial')
@@ -414,9 +441,11 @@ def execute(args):
                             trial['install'] = parallel(install, guests)
                             save(receipt, report)
                             require_success(trial['install'], 'install')
-                            trial['writes'] = parallel(lambda g: g.call('write', {'marker': trial['markers'][g.variant]}), guests)
+                            trial['inventory'] = parallel(lambda g: g.call('inventory'), guests)
                             save(receipt, report)
-                            require_success(trial['writes'], 'durable write')
+                            trial['writes'] = parallel(lambda g: write_marker(g, trial['inventory'][g.variant],
+                                                                             trial['markers'][g.variant]), guests)
+                            save(receipt, report)
                         for phase in PHASES:
                             if phase == 'after' and not args.network_only:
                                 trial['restart'] = parallel(lambda g: g.call('restart', timeout=360), guests)
@@ -425,7 +454,12 @@ def execute(args):
                             trial['network'][phase] = network_phase(guests, listener, not args.network_only)
                             save(receipt, report)
                             if not args.network_only:
-                                trial['captures'][phase] = parallel(lambda g: g.call('capture', {'query': QUESTION}), guests)
+                                def capture(g):
+                                    write = trial['writes'][g.variant].get('write') or {}
+                                    if write.get('ok') is not True or not write.get('ids'):
+                                        return {'skipped': 'no confirmed durable write'}
+                                    return g.call('capture', {'query': QUESTION})
+                                trial['captures'][phase] = parallel(capture, guests)
                             save(receipt, report)
                     finally:
                         listener.shutdown()

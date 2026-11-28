@@ -3,6 +3,7 @@
 import base64
 import errno
 import hashlib
+from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
@@ -55,6 +56,9 @@ def call_mcp(name, args, session):
         # Only fixed diagnostic categories may cross the guest boundary.
         diagnostic = (proc.stderr + proc.stdout).lower()
         reason = next((label for needle, label in (
+            ('is not a registered project in workspace', 'project not registered in this workspace'),
+            ('registry resolution failed', 'project registry lookup failed'),
+            ('harness_forbidden', 'project scope refused'),
             ('journal_id', 'write journal receipt'),
             ('embedding_backend_degraded', 'embedding backend degraded'),
             ('embed', 'embedding failure'),
@@ -230,19 +234,39 @@ def start_operator():
     ready()
 
 
+def inventory(_):
+    session = new_session()
+    # The installed operator's project picker returns its full registered list,
+    # including each project's parent. Stay on this guest, without redirects.
+    connection = HTTPConnection('127.0.0.1', PORT, timeout=30)
+    try:
+        connection.request('GET', '/api/harness/projects')
+        response = connection.getresponse()
+        if response.status != 200:
+            raise RuntimeError(f'guest project inventory returned HTTP {response.status}')
+        rows = json.load(response).get('projects')
+    finally:
+        connection.close()
+    if not isinstance(rows, list):
+        raise ValueError('guest project inventory is incomplete')
+    projects = []
+    for row in rows:
+        if not isinstance(row, dict) or not row.get('slug') or not isinstance(row.get('path'), str):
+            raise ValueError('guest project inventory contains an incomplete entry')
+        directory = Path(row['path'])
+        projects.append({'slug': row['slug'], 'kind': row.get('harness_kind'),
+                         'pot': row.get('hive_slug'), 'parent': row.get('parent_slug'),
+                         'fixture': row['slug'] == HARNESS and directory.is_absolute() and directory.is_dir()})
+    return {'workspace': WORKSPACE, 'session': session, 'projects': projects}
+
+
 def write(data):
     session = new_session()
-    harness_dir = HOME / HARNESS
-    harness_dir.mkdir(exist_ok=True)
-    registered = tool('harness:create', {'slug': HARNESS, 'path': str(harness_dir),
-                                         'blueprintId': 'research'}, session)
-    if registered.get('ok') is not True or registered.get('slug') != HARNESS:
-        raise RuntimeError('research harness registration was not confirmed')
     receipt = tool('memory:remember', {
         'content': 'The agreed project convention for the cobalt ledger rehearsal is ' + data['marker'] + '.',
         'kind': 'project', 'harness_slug': HARNESS,
     }, session)
-    return {'session': session, 'harness': registered['slug'], 'write': receipt}
+    return {'session': session, 'harness': HARNESS, 'write': receipt}
 
 
 def capture(data):
@@ -272,7 +296,7 @@ def restart():
     current = generation()
     if old == current:
         raise RuntimeError('operator process did not restart')
-    return {'old': old, 'new': current}
+    return {'old': old, 'new': current, 'database': store_identity(), 'credentialSha256': sha(TOKEN_FILE)}
 
 
 def network(request):
@@ -300,7 +324,7 @@ def network(request):
 
 if __name__ == '__main__':
     os.umask(0o077)
-    actions = {'network': network, 'install': install, 'write': write, 'capture': capture,
+    actions = {'network': network, 'install': install, 'inventory': inventory, 'write': write, 'capture': capture,
                'restart': lambda _: restart()}
     try:
         result = actions[sys.argv[1]](json.load(sys.stdin))
