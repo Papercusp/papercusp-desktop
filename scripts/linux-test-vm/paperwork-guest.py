@@ -1,5 +1,6 @@
 """Guest side of paperwork-eval.py. Receives only the local case and owned test ports."""
 
+import base64
 import errno
 import hashlib
 import json
@@ -9,7 +10,7 @@ import socket
 import subprocess
 import sys
 import time
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 from urllib.request import urlopen
 import uuid
 
@@ -23,6 +24,8 @@ UNIT = 'paperwork-operator.service'
 PORT = 17370
 PG_PORT = 17371
 HARNESS = 'paperwork-fixture'
+WORKSPACE = 'paperwork-eval'
+TOKEN_FILE = STATE / 'superuser-token'
 
 
 def output(argv, **kwargs):
@@ -38,20 +41,105 @@ def sha(path):
         return acc.hexdigest()
 
 
-def tool(name, args, session):
+def call_mcp(name, args, session):
     client = [SIDECAR / 'bin/node', RUNTIME / 'mcp-call.mjs', name, '--json', '-',
-              '--workspace', 'paperwork-eval', '--client', session, '--transport', 'http', '--port', str(PORT)]
+              '--workspace', WORKSPACE, '--client', session, '--transport', 'http', '--port', str(PORT)]
     # The client only receives the path of this VM's *locally minted* token.
     env = {'HOME': str(HOME), 'PATH': '/usr/bin:/bin', 'PAPERCUSP_HOME': str(STATE),
-           'PAPERCUSP_MCP_TOKEN_FILE': str(STATE / 'superuser-token')}
+           'PAPERCUSP_WORKSPACE_ID': WORKSPACE, 'PAPERCUSP_WORKSPACE': WORKSPACE,
+           'PAPERCUSP_MCP_TOKEN_FILE': str(TOKEN_FILE)}
     proc = subprocess.run(client, input=json.dumps(args), text=True, capture_output=True,
                           env=env, timeout=150)
-    if proc.returncode:
-        # Do not copy credential diagnostics from a CLI into comparison receipts.
-        raise RuntimeError(f'guest tool {name} failed (exit {proc.returncode})')
+    # The client returns 6 for an otherwise successful, paginated response.
+    if proc.returncode not in (0, 6):
+        # Only fixed diagnostic categories may cross the guest boundary.
+        diagnostic = (proc.stderr + proc.stdout).lower()
+        reason = next((label for needle, label in (
+            ('journal_id', 'write journal receipt'),
+            ('embedding_backend_degraded', 'embedding backend degraded'),
+            ('embed', 'embedding failure'),
+            ('mem0', 'memory backend failure'),
+            ('not configured', 'missing configuration'),
+            ('unknown_workspace', 'workspace not registered'),
+            ('shared memory segment', 'PostgreSQL shared memory unavailable'),
+            ('no superuser token', 'local credential missing'),
+            ('invalid_bearer', 'local credential rejected'),
+            ('unauthorized', 'authorization refused'),
+            ('forbidden', 'scope refused'),
+            ('not registered', 'registration missing'),
+            ('unregistered', 'registration missing'),
+            ('blueprint', 'blueprint resolution or validation'),
+            ('incomplete', 'incomplete response'),
+            ('invalid_request_context', 'invalid request context'),
+            ('unknown tool', 'tool unavailable'),
+            ('timeout', 'timeout'),
+        ) if needle in diagnostic), 'unclassified')
+        raise RuntimeError(f'guest tool {name} failed (exit {proc.returncode}, {reason})')
     data = json.loads(proc.stdout)
+    if proc.returncode == 6 and not (isinstance(data, dict) and data.get('_projection', {}).get('truncated')):
+        raise RuntimeError(f'guest tool {name} returned incomplete evidence without a spill')
+    return data
+
+
+def read_spill(cursor, session):
+    if not isinstance(cursor, dict) or cursor.get('tool') != 'capability:read':
+        raise ValueError('missing guest spill cursor')
+    args = cursor.get('args') or {}
+    path = args.get('file_path')
+    if not isinstance(path, str):
+        raise ValueError('missing guest spill path')
+    uri = urlparse(path)
+    if uri.scheme == 'papercusp' and uri.netloc in ('scratch-spool', 'scratch-memory'):
+        # These opaque handles are scoped by the served manifest.
+        local = bool(uri.path[1:]) and '/' not in uri.path[1:] and not uri.query and not uri.fragment
+    else:
+        if uri.scheme == 'papercusp' and uri.netloc == 'scratch':
+            path = str(STATE / 'scratch' / unquote(uri.path.lstrip('/')))
+        local = Path(path).is_absolute() and Path(path).resolve().is_relative_to((STATE / 'scratch' / WORKSPACE).resolve())
+        args = {**args, 'file_path': path}
+    if not local:
+        raise ValueError('spill reference points outside the guest workspace')
+
+    body = bytearray()
+    reference = None
+    while True:
+        if (args.get('file_path') != path or args.get('byte_offset') != len(body)
+                or type(args.get('byte_limit')) is not int or args['byte_limit'] <= 0):
+            raise ValueError('guest spill cursor does not continue the previous page')
+        page = call_mcp('capability:read', {k: args[k] for k in ('file_path', 'byte_offset', 'byte_limit')}, session)
+        manifest = page.get('reference') or {}
+        if (page.get('ok') is not True or page.get('encoding') != 'base64' or page.get('file_path') != path
+                or page.get('byte_offset') != len(body) or manifest.get('workspaceId') != WORKSPACE
+                or type(manifest.get('byteCount')) is not int or page.get('total_bytes') != manifest['byteCount']
+                or (reference is not None and reference != manifest)):
+            raise ValueError('guest spill identity or byte range changed')
+        reference = manifest
+        chunk = base64.b64decode(page.get('data', ''), validate=True)
+        if not chunk or len(chunk) != page.get('byte_length') or len(body) + len(chunk) > manifest['byteCount']:
+            raise ValueError('incomplete guest spill page')
+        body.extend(chunk)
+        following = page.get('next_cursor')
+        if page.get('eof') is True:
+            if len(body) != manifest['byteCount'] or following is not None:
+                raise ValueError('premature guest spill end')
+            break
+        if not isinstance(following, dict) or following.get('tool') != 'capability:read':
+            raise ValueError('missing guest spill continuation')
+        args = following.get('args') or {}
+
+    offset = reference.get('bodyOffsetInPayload')
+    if (type(offset) is not int or not 0 <= offset < len(body) or offset != cursor.get('bodyOffsetInPayload')
+            or hashlib.sha256(body).hexdigest() != reference.get('sha256')):
+        raise ValueError('guest spill checksum or JSON body offset mismatch')
+    return json.loads(body[offset:])
+
+
+def tool(name, args, session):
+    data = call_mcp(name, args, session)
+    if isinstance(data, dict) and data.get('_projection', {}).get('truncated'):
+        data = read_spill(data['_projection'].get('cursor'), session)
     if isinstance(data, dict) and (data.get('ok') is False or data.get('_partial') or
-                                  data.get('state') == 'incomplete'):
+                                  data.get('_projection', {}).get('truncated') or data.get('state') == 'incomplete'):
         raise RuntimeError(f'guest tool {name} returned incomplete evidence')
     return data
 
@@ -62,14 +150,23 @@ def ready():
         try:
             with urlopen(f'http://127.0.0.1:{PORT}/api/health', timeout=3) as response:
                 health = json.load(response)
-            if health and (STATE / 'embedded-pg.json').is_file():
+            if (health and (STATE / 'embedded-pg.json').is_file()
+                    and TOKEN_FILE.is_file() and TOKEN_FILE.stat().st_size > 0):
                 return
         except (ValueError, OSError):
             pass
         if output(['systemctl', 'show', '-p', 'ActiveState', '--value', UNIT]) == 'failed':
             raise RuntimeError('guest operator unit failed before readiness')
         time.sleep(1)
-    raise RuntimeError('guest operator or guest-local database never became ready')
+    raise RuntimeError('guest operator, database or locally issued credential never became ready')
+
+
+def new_session():
+    session = 'su-' + str(uuid.uuid4())
+    identity = tool('coord:whoami', {}, session)
+    if identity.get('workspaceId') != WORKSPACE or identity.get('ownerId') != session:
+        raise RuntimeError('guest operator did not confirm the local workspace and client identity')
+    return identity['ownerId']
 
 
 def generation():
@@ -101,38 +198,56 @@ def store_identity():
 def install(data):
     if sha(HOME / 'runtime.tgz') != data['package']:
         raise ValueError('runtime archive checksum mismatch')
-    SIDECAR.mkdir(parents=True)
-    output(['tar', '-xzf', HOME / 'runtime.tgz', '-C', SIDECAR], timeout=450)
-    if sha(SIDECAR / 'serve.mjs') != data['serve'] or sha(SIDECAR / 'db-seed.dump') != data['seed']:
-        raise ValueError('operator or database seed checksum mismatch')
-    (RUNTIME / 'bootstrap.sh').write_text(data.pop('bootstrap'))
-    (RUNTIME / 'mcp-call.mjs').write_text(data.pop('client'))
+    RUNTIME.mkdir()
+    output(['tar', '-xzf', HOME / 'runtime.tgz', '--strip-components=1', '-C', RUNTIME], timeout=450)
+    provenance = json.loads((SIDECAR / 'build-provenance.json').read_text())
+    if (provenance.get('buildSha') != data['build'] or sha(SIDECAR / 'serve.mjs') != data['serve']
+            or sha(SIDECAR / 'db-seed.dump') != data['seed']):
+        raise ValueError('installed operator, build provenance or database seed differs from the controller')
+    client = RUNTIME / 'mcp-call.mjs'
+    client.write_text(data.pop('client'))
+    if sha(client) != data['clientSha256']:
+        raise ValueError('guest client checksum mismatch')
+    (HOME / 'runtime.tgz').unlink()
     CONFIG.write_text(json.dumps(data))
+    start_operator()
+    return {'build': data['build'], 'database': store_identity(), 'worker': generation(),
+            'credentialSha256': sha(TOKEN_FILE)}
+
+
+def start_operator():
+    # The controller closes SSH between stages. Keep the service user's IPC
+    # objects alive across the last logout, as on a headless server install.
+    output(['sudo', '-n', 'loginctl', 'enable-linger', 'tester'])
     output(['sudo', '-n', 'systemd-run', '--quiet', '--unit', UNIT, '--uid', 'tester',
             '--property', 'WorkingDirectory=' + str(RUNTIME), '/usr/bin/env', '-i',
             'HOME=' + str(HOME), 'PATH=/usr/bin:/bin', 'LANG=C.UTF-8', 'PAPERCUSP_HOME=' + str(STATE),
-            'PAPERCUSP_WORKSPACE=paperwork-eval', 'PAPERCUSP_HONO_PORT=' + str(PORT),
+            'PAPERCUSP_WORKSPACE_ID=' + WORKSPACE, 'PAPERCUSP_WORKSPACE=' + WORKSPACE,
+            'PAPERCUSP_MEMORY_EMBEDDER=gemma', 'PAPERCUSP_TRANSFORMERS_LOCAL_ONLY=1',
+            'PAPERCUSP_HONO_PORT=' + str(PORT),
             'PAPERCUSP_PG_PORT=' + str(PG_PORT), 'PAPERCUSP_DISABLE_DOGFOOD_HIVE=1',
-            '/bin/sh', RUNTIME / 'bootstrap.sh', '--ensure'])
+            '/bin/sh', RUNTIME / 'start-server', '--ensure'])
     ready()
-    return {'build': data['build'], 'database': store_identity(), 'worker': generation()}
 
 
 def write(data):
-    session = 'su-' + str(uuid.uuid4())
+    session = new_session()
     harness_dir = HOME / HARNESS
     harness_dir.mkdir(exist_ok=True)
-    tool('harness:create', {'slug': HARNESS, 'path': str(harness_dir)}, session)
+    registered = tool('harness:create', {'slug': HARNESS, 'path': str(harness_dir),
+                                         'blueprintId': 'research'}, session)
+    if registered.get('ok') is not True or registered.get('slug') != HARNESS:
+        raise RuntimeError('research harness registration was not confirmed')
     receipt = tool('memory:remember', {
         'content': 'The agreed project convention for the cobalt ledger rehearsal is ' + data['marker'] + '.',
         'kind': 'project', 'harness_slug': HARNESS,
     }, session)
-    return {'session': session, 'write': receipt}
+    return {'session': session, 'harness': registered['slug'], 'write': receipt}
 
 
 def capture(data):
     case = json.loads(CONFIG.read_text())
-    session = 'su-' + str(uuid.uuid4())
+    session = new_session()
     retrieval = tool('memory:search', {'query': data['query'], 'harness_slug': HARNESS,
                                        'harnessOnly': True}, session)
     built = tool('operator:preview_prompt', {'brain': 'converse', 'role': 'operator', 'hostTrust': 'owner',
@@ -143,7 +258,8 @@ def capture(data):
         raise RuntimeError('operator did not return the full pre-inference prompt')
     return {k: case[k] for k in ('run', 'guest', 'repeat', 'settings')} | {
         'session': session, 'query': data['query'], 'boot': Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
-        'worker': generation(), 'db': store_identity(), 'retrieval': json.dumps(retrieval),
+        'worker': generation(), 'credentialSha256': sha(TOKEN_FILE),
+        'db': store_identity(), 'retrieval': json.dumps(retrieval),
         'builder': built.get('provenance', {}).get('builder'),
         'prompt': built['systemPromptText'] + '\n' + built['userPromptText'],
     }
@@ -159,9 +275,13 @@ def restart():
     return {'old': old, 'new': current}
 
 
-def network(targets):
+def network(request):
     rows = {}
-    for name, port in targets.items():
+    worker = generation() if request['operator'] else None
+    with socket.create_connection(('127.0.0.1', 22), timeout=3) as local:
+        if local.makefile('rb').read(8) != b'SSH-2.0-':
+            raise RuntimeError('guest-local SSH listener did not answer the positive control')
+    for name, port in request['targets'].items():
         # The controller supplies only its own ephemeral listener and the SSH
         # forwards of this trial. SLIRP's host alias is fixed by the launch profile.
         try:
@@ -173,7 +293,9 @@ def network(targets):
                 rows[name] = 'denied'
             else:
                 raise
-    return rows
+    if worker is not None and generation() != worker:
+        raise RuntimeError('operator worker changed during the network checks')
+    return {'worker': worker, 'localListener': 'ssh', 'targets': rows}
 
 
 if __name__ == '__main__':
@@ -184,6 +306,14 @@ if __name__ == '__main__':
         result = actions[sys.argv[1]](json.load(sys.stdin))
     except subprocess.CalledProcessError as exc:
         result = {'error': f'guest {sys.argv[1]}: {Path(exc.cmd[0]).name} exited {exc.returncode}'}
+    except subprocess.TimeoutExpired:
+        result = {'error': f'guest {sys.argv[1]} timed out'}
     except (RuntimeError, OSError, ValueError) as exc:
         result = {'error': str(exc)}
+    if 'error' in result:
+        # systemd's machine-readable state contains no environment or command
+        # line. Preserve it before the private disk is removed.
+        state = subprocess.run(['systemctl', 'show', UNIT, '-p', 'ActiveState', '-p', 'Result',
+                                '-p', 'ExecMainStatus'], capture_output=True, text=True, timeout=10)
+        result['service'] = dict(line.split('=', 1) for line in state.stdout.splitlines() if '=' in line)
     print(json.dumps(result))

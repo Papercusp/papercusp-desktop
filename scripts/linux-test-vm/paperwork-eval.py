@@ -65,15 +65,46 @@ def require_success(rows, operation):
         raise RuntimeError(f'{operation} failed for {", ".join(failed)}')
 
 
+def restricted_boot(row, name):
+    """Check the recorded live process against the evaluation device profile."""
+    args = row.get('argv') or []
+    disk = Path(row.get('overlay') or '')
+    root = disk.parent
+    identity = row.get('diskIdentity')
+    port = row.get('sshPort')
+    if (not disk.is_absolute() or disk.name != 'overlay.qcow2' or root.name != name or
+            root.parent.name != 'run' or row.get('name') != name or
+            row.get('backing') != str(root.parent.parent / 'images/ubuntu-24.04-base.img') or
+            not isinstance(identity, list) or len(identity) != 2 or
+            not all(isinstance(value, int) for value in identity) or
+            not isinstance(port, int) or not 0 < port < 65536 or
+            not args or Path(args[0]).name != 'qemu-system-x86_64'):
+        return False
+    # RAM and CPU count come from the shared VM launcher. Every device,
+    # forward, file and control channel must match the running process.
+    if len(args) < 13 or not args[10].isdigit() or not args[12].isdigit():
+        return False
+    expected = ['-name', 'papercusp-testvm-' + name, '-no-user-config', '-nodefaults',
+                '-machine', 'q35,accel=kvm', '-cpu', 'host',
+                '-m', args[10], '-smp', args[12],
+                '-drive', f'if=virtio,format=qcow2,file={disk}',
+                '-drive', f'if=virtio,format=raw,readonly=on,file={root / "seed.iso"}',
+                '-netdev', f'user,id=net0,restrict=on,ipv6=off,hostfwd=tcp:127.0.0.1:{port}-:22',
+                '-device', 'virtio-net-pci,netdev=net0', '-display', 'none', '-monitor', 'none',
+                '-serial', f'file:{root / "serial.log"}', '-pidfile', str(root / 'qemu.pid'), '-daemonize']
+    return args[1:] == expected
+
+
 class Guest:
     def __init__(self, home, run_id, repeat, variant):
         self.name = f'eval-{run_id}-{repeat}-{variant}'
         self.variant = variant
         self.root = home / 'run' / self.name
         self.root.mkdir(mode=0o700)
+        # Use the maintained rig sizing. A desktop operator plus its workers
+        # and embedded PostgreSQL can OOM after the HTTP health check at 4 GiB.
         self.env = {'HOME': str(Path.home()), 'PATH': os.defpath + ':/usr/local/bin',
-                    'PAPERCUSP_TESTVM_HOME': str(home),
-                    'PAPERCUSP_TESTVM_RAM_MB': '4096', 'PAPERCUSP_TESTVM_CPUS': '2'}
+                    'PAPERCUSP_TESTVM_HOME': str(home)}
         for key in ('XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'):
             if key in os.environ:
                 self.env[key] = os.environ[key]
@@ -125,17 +156,14 @@ class Guest:
         boot_id = run(self.ssh + ['cat /proc/sys/kernel/random/boot_id']).decode().strip()
         disk = self.root / 'overlay.qcow2'
         chain = json.loads(run(['qemu-img', 'info', '-U', '--output=json', '--backing-chain', disk]))
-        drives = [args[i + 1] for i, a in enumerate(args) if a == '-drive']
-        if (args.count('-netdev') != 1 or args.count('-device') != 1 or
-                args[args.index('-device') + 1] != 'virtio-net-pci,netdev=net0' or
-                '-nodefaults' not in args or any(a in args for a in ('-spice', '-virtfs', '-chardev')) or
-                drives != [f'if=virtio,format=qcow2,file={disk}',
-                           f'if=virtio,format=raw,readonly=on,file={self.root / "seed.iso"}'] or
-                len(chain) != 2 or Path(chain[1]['filename']).resolve() != self.root.parents[1] / 'images/ubuntu-24.04-base.img'):
-            raise ValueError('running devices or backing chain differ from the evaluation profile')
-        return {'boot': boot_id, 'name': self.name, 'hostKey': self.host_key, 'sshPort': self.port,
-                'pid': pid, 'argv': args, 'overlay': str(disk), 'backing': chain[1]['filename'],
-                'diskIdentity': [disk.stat().st_dev, disk.stat().st_ino]}
+        if len(chain) != 2 or Path(chain[0]['filename']).resolve() != disk:
+            raise ValueError('unexpected writable disk or backing chain')
+        record = {'boot': boot_id, 'name': self.name, 'hostKey': self.host_key, 'sshPort': self.port,
+                  'pid': pid, 'argv': args, 'overlay': str(disk), 'backing': str(Path(chain[1]['filename']).resolve()),
+                  'diskIdentity': [disk.stat().st_dev, disk.stat().st_ino]}
+        if not restricted_boot(record, self.name):
+            raise ValueError('running devices or disk ancestry differ from the evaluation profile')
+        return record
 
     def arguments(self):
         return Path(f'/proc/{self.qemu_pid}/cmdline').read_bytes().decode().rstrip('\0').split('\0')
@@ -182,19 +210,10 @@ class Guest:
         return {'stopped': True, 'diskRemoved': not self.root.exists()}
 
 
-def package_runtime(sidecar, dest):
-    # Only installed application files enter the archive. The input is the
-    # distributable database seed, never a dump of the operator's live database.
-    roots = ['bin', 'node_modules', 'serve.mjs', 'db-sql', 'db-seed.dump', 'prompts',
-             'harness', 'rubrics', 'templates', 'goal-packages', 'internal-docs',
-             'build-provenance.json', 'sidecar-preload.js', 'sql']
-    roots += sorted(p.name for p in sidecar.glob('*.worker.mjs'))
-    roots += sorted(p.name for p in sidecar.glob('*.script.mjs'))
-    run(['tar', '-czf', dest, '-C', sidecar, *roots], env={**os.environ, 'GZIP': '-1'}, timeout=900)
-    wrapper = DESKTOP / 'bin/start-headless-server.sh'
+def runtime_metadata(sidecar, archive):
     cli = DESKTOP.parent / 'scripts/mcp-call.mjs'
-    return {'package': digest(dest), 'seed': digest(sidecar / 'db-seed.dump'),
-            'serve': digest(sidecar / 'serve.mjs'), 'bootstrap': wrapper.read_text(),
+    return {'package': digest(archive), 'seed': digest(sidecar / 'db-seed.dump'),
+            'serve': digest(sidecar / 'serve.mjs'), 'clientSha256': digest(cli),
             'client': cli.read_text(), 'build': json.loads((sidecar / 'build-provenance.json').read_text())['buildSha']}
 
 
@@ -203,7 +222,7 @@ class Challenge(socketserver.BaseRequestHandler):
         self.request.sendall(self.server.challenge)
 
 
-def network_phase(guests, listener):
+def network_phase(guests, listener, operator):
     import socket
     endpoints = {k: v.port for k, v in guests.items()}
     endpoints['controller'] = listener.server_address[1]
@@ -219,36 +238,51 @@ def network_phase(guests, listener):
         return fresh
 
     before = health()
-    results = parallel(lambda g: g.call('network', {k: v for k, v in endpoints.items() if k != g.variant}), guests)
+    results = parallel(lambda g: g.call('network', {
+        'operator': operator, 'targets': {k: v for k, v in endpoints.items() if k != g.variant}
+    }), guests)
     return {'healthyBefore': before, 'sources': results, 'healthyAfter': health()}
 
 
-def grade(report):
+def grade(report, *, preflight=False):
     problems = []
     prior_markers = set()
     prior_boots = set()
     prior_stores = set()
+    prior_credentials = set()
     sessions = set()
-    expected = set(VARIANTS)
-    if report.get('variants') != VARIANTS or report.get('question') != QUESTION:
+    variants = {'baseline': VARIANTS['baseline']} if preflight else VARIANTS
+    repeats = ('1',) if preflight else ('1', '2')
+    expected = set(variants)
+    if report.get('variants') != variants or report.get('question') != QUESTION:
         problems.append('unexpected comparison inputs')
     if not all(report.get('runtime', {}).get(k) for k in ('package', 'build', 'serve', 'seed')):
         problems.append('unidentified runtime or database seed')
-    if set(report['trials']) != {'1', '2'}:
+    if not report.get('baseSha256') or report.get('baseSha256After') != report['baseSha256']:
+        problems.append('unidentified or changed base image')
+    if set(report['trials']) != set(repeats):
         problems.append('missing fresh-seed trial')
-    for index, trial in report['trials'].items():
+    for index in repeats:
+        if index not in report['trials']:
+            continue
+        trial = report['trials'][index]
         before_workers = {}
         if 'error' in trial:
             problems.append(f'{index}: {trial["error"]}')
         markers = trial.get('markers', {})
-        if set(markers) != expected or len(set(markers.values()) - prior_markers) != 4:
+        if set(markers) != expected or len(set(markers.values()) - prior_markers) != len(expected):
             problems.append(f'{index}: invalid marker manifest')
         boots = trial.get('boots', {})
         if set(boots) != expected:
             problems.append(f'{index}: wrong boot manifest')
         for field in ('boot', 'overlay', 'hostKey', 'sshPort'):
-            if len({v.get(field) for v in boots.values() if v.get(field)}) != 4:
+            if len({v.get(field) for v in boots.values() if v.get(field)}) != len(expected):
                 problems.append(f'{index}: absent or aliased {field}')
+        for name, row in boots.items():
+            if not restricted_boot(row, f'eval-{report["run"]}-{index}-{name}'):
+                problems.append(f'{index}/{name}: incomplete or unexpected QEMU profile')
+        if len({tuple(row.get('diskIdentity') or []) for row in boots.values()}) != len(expected):
+            problems.append(f'{index}: aliased writable disk')
         current_boots = {row.get('boot') for row in boots.values()}
         if current_boots & prior_boots:
             problems.append(f'{index}: reused guest boot')
@@ -257,6 +291,17 @@ def grade(report):
             rows = trial.get(stage, {})
             if set(rows) != expected or any(not v or 'error' in v for v in rows.values()):
                 problems.append(f'{index}: incomplete {stage}')
+        credentials = {row.get('credentialSha256') for row in trial.get('install', {}).values()}
+        if None in credentials or len(credentials - prior_credentials) != len(expected):
+            problems.append(f'{index}: absent or reused local credential')
+        prior_credentials.update(credentials)
+        for name, row in trial.get('writes', {}).items():
+            write = row.get('write') or {}
+            session = row.get('session')
+            if (not session or session in sessions or row.get('harness') != 'paperwork-fixture' or
+                    write.get('ok') is not True or not write.get('ids')):
+                problems.append(f'{index}/{name}: unconfirmed local durable write')
+            sessions.add(session)
         for phase in PHASES:
             network = trial.get('network', {}).get(phase, {})
             sources = network.get('sources', {})
@@ -266,13 +311,17 @@ def grade(report):
             if set(captures) != expected:
                 problems.append(f'{index}/{phase}: wrong capture manifest')
             db_ids = set()
-            for name in VARIANTS:
+            for name in variants:
                 tag = f'{index}/{phase}/{name}'
-                row = sources.get(name, {})
+                network_row = sources.get(name, {})
+                row = network_row.get('targets', {})
                 targets = expected - {name} | {'controller'}
                 if set(row) != targets or any(v != 'denied' for v in row.values()):
                     problems.append(tag + ': missing or reachable network target')
                 sample = captures.get(name, {})
+                if (network_row.get('localListener') != 'ssh' or not network_row.get('worker')
+                        or network_row['worker'] != sample.get('worker')):
+                    problems.append(tag + ': network check lacks a matching worker or local listener')
                 boot = boots.get(name, {}).get('boot')
                 local = markers.get(name)
                 prohibited = (set(markers.values()) - {local}) | prior_markers
@@ -294,6 +343,8 @@ def grade(report):
                 installed = trial.get('install', {}).get(name, {})
                 replaced = trial.get('restart', {}).get(name, {})
                 if (installed.get('database') != sample.get('db') or
+                        installed.get('credentialSha256') != sample.get('credentialSha256') or
+                        installed.get('worker') != replaced.get('old') or
                         replaced.get('old' if phase == 'before' else 'new') != sample.get('worker') or
                         installed.get('build') != report.get('runtime', {}).get('build')):
                     problems.append(tag + ': installation or restart receipt does not match capture')
@@ -304,7 +355,7 @@ def grade(report):
                     if (sample.get('db') != prev.get('db') or sample.get('session') == prev.get('session') or
                             sample.get('worker') == prev.get('worker')):
                         problems.append(tag + ': worker restart or store continuity unproved')
-            if None in db_ids or len(db_ids) != 4:
+            if None in db_ids or len(db_ids) != len(expected):
                 problems.append(f'{index}/{phase}: absent or shared database')
             if phase == 'after':
                 if db_ids & prior_stores:
@@ -321,26 +372,32 @@ def execute(args):
     os.umask(0o077)
     home = args.vm_home.resolve()
     base = home / 'images/ubuntu-24.04-base.img'
-    run_id = uuid.uuid4().hex[:16]
+    run_id = uuid.uuid4().hex
     evidence = home / 'artifacts' / ('paperwork-' + run_id)
     evidence.mkdir(parents=True, mode=0o700)
     print(f'Evidence {evidence}', flush=True)
     receipt = evidence / 'receipt.json'
-    report = {'run': run_id, 'baseSha256': digest(base), 'variants': VARIANTS,
+    variants = {'baseline': VARIANTS['baseline']} if args.preflight else VARIANTS
+    report = {'run': run_id, 'baseSha256': digest(base), 'variants': variants,
+              'kind': 'single-guest preflight' if args.preflight else 'four-guest trials',
               'question': QUESTION, 'trials': {}, 'treatmentCoverage': 'infrastructure fixture only'}
     save(receipt, report)
     with tempfile.TemporaryDirectory(prefix='paperwork-media-') as temp:
-        package = Path(temp) / 'runtime.tgz'
-        metadata = {} if args.network_only else package_runtime(args.sidecar.resolve(), package)
-        report['runtime'] = {k: v for k, v in metadata.items() if k not in ('bootstrap', 'client')}
-        for repeat in (1, 2):
+        package = args.runtime_archive or Path(temp) / 'runtime.tgz'
+        metadata = {}
+        if not args.network_only:
+            if not args.runtime_archive:
+                run([sys.executable, DESKTOP / 'bin/pack-headless-server.py', args.sidecar, package], timeout=1200)
+            metadata = runtime_metadata(args.sidecar, package)
+        report['runtime'] = {k: v for k, v in metadata.items() if k != 'client'}
+        for repeat in ((1,) if args.preflight else (1, 2)):
             guests = {}
-            trial = {'markers': {k: 'cobalt-' + secrets.token_hex(16) for k in VARIANTS},
-                     'captures': {}, 'network': {}, 'expectedGuests': list(VARIANTS)}
+            trial = {'markers': {k: 'cobalt-' + secrets.token_hex(16) for k in variants},
+                     'captures': {}, 'network': {}, 'expectedGuests': list(variants)}
             report['trials'][str(repeat)] = trial
             save(receipt, report)
             try:
-                for variant in VARIANTS:
+                for variant in variants:
                     guests[variant] = Guest(home, run_id, repeat, variant)
                 trial['boots'] = parallel(lambda g: g.boot(), guests)
                 save(receipt, report)
@@ -361,11 +418,13 @@ def execute(args):
                             save(receipt, report)
                             require_success(trial['writes'], 'durable write')
                         for phase in PHASES:
-                            trial['network'][phase] = network_phase(guests, listener)
+                            if phase == 'after' and not args.network_only:
+                                trial['restart'] = parallel(lambda g: g.call('restart', timeout=360), guests)
+                                save(receipt, report)
+                                require_success(trial['restart'], 'restart')
+                            trial['network'][phase] = network_phase(guests, listener, not args.network_only)
+                            save(receipt, report)
                             if not args.network_only:
-                                if phase == 'after':
-                                    trial['restart'] = parallel(lambda g: g.call('restart', timeout=360), guests)
-                                    require_success(trial['restart'], 'restart')
                                 trial['captures'][phase] = parallel(lambda g: g.call('capture', {'query': QUESTION}), guests)
                             save(receipt, report)
                     finally:
@@ -375,13 +434,13 @@ def execute(args):
             finally:
                 trial['cleanup'] = parallel(lambda g: g.close(), guests)
                 save(receipt, report)
-            if 'error' in trial:
-                break
-    report['problems'] = grade(report)
-    report['passed'] = not report['problems']
+    report['baseSha256After'] = digest(base)
+    report['problems'] = grade(report, preflight=args.preflight)
+    verdict = 'preflightPassed' if args.preflight else 'passed'
+    report[verdict] = not report['problems']
     save(receipt, report)
-    print(json.dumps({'receipt': str(receipt), 'passed': report['passed'], 'problems': report['problems']}))
-    return int(not report['passed'])
+    print(json.dumps({'receipt': str(receipt), verdict: report[verdict], 'problems': report['problems']}))
+    return int(not report[verdict])
 
 
 if __name__ == '__main__':
@@ -389,10 +448,13 @@ if __name__ == '__main__':
     parser.add_argument('--grade', type=Path, help='grade an existing receipt')
     parser.add_argument('--vm-home', type=Path, default=Path.home() / 'papercup-linux-test-vm')
     parser.add_argument('--sidecar', type=Path, default=Path('/usr/lib/Papercusp Server/sidecar'))
-    parser.add_argument('--network-only', action='store_true', help='diagnose reachability; never qualifies application isolation')
+    parser.add_argument('--runtime-archive', type=Path, help='reuse the same pack-headless-server.py archive across runs')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--preflight', action='store_true', help='run or grade one baseline guest across a worker restart')
+    mode.add_argument('--network-only', action='store_true', help='diagnose reachability; never qualifies application isolation')
     opts = parser.parse_args()
     if opts.grade:
-        issues = grade(json.loads(opts.grade.read_text()))
-        print(json.dumps({'passed': not issues, 'problems': issues}))
+        issues = grade(json.loads(opts.grade.read_text()), preflight=opts.preflight)
+        print(json.dumps({'preflightPassed' if opts.preflight else 'passed': not issues, 'problems': issues}))
         sys.exit(bool(issues))
     sys.exit(execute(opts))
