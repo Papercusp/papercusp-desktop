@@ -122,9 +122,9 @@ vm_live_ports() {
     *$'\n'"papercusp-testvm-$name"$'\n'*) ;;
     *) return 1 ;;   # a recycled pid, or not a vmctl-booted qemu
   esac
-  local re_ssh='hostfwd=tcp::([0-9]+)-:22(,|$)' re_op='hostfwd=tcp::([0-9]+)-:3070(,|$)' re_spice='(^|,)port=([0-9]+)(,|$)'
+  local re_ssh='hostfwd=tcp:(127\.0\.0\.1)?:([0-9]+)-:22(,|$)' re_op='hostfwd=tcp::([0-9]+)-:3070(,|$)' re_spice='(^|,)port=([0-9]+)(,|$)'
   while IFS= read -r line; do
-    [[ $line =~ $re_ssh ]] && ssh="${BASH_REMATCH[1]}"
+    [[ $line =~ $re_ssh ]] && ssh="${BASH_REMATCH[2]}"
     [[ $line =~ $re_op ]] && op="${BASH_REMATCH[1]}"
     [ "$prev" = "-spice" ] && [[ $line =~ $re_spice ]] && spice="${BASH_REMATCH[2]}"
     prev="$line"

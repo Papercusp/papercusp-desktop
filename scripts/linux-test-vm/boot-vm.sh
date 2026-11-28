@@ -26,6 +26,37 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
 
 NAME="${1:?usage: boot-vm.sh <name>}"
 
+# eval-* is a separate, single-use launch profile. Build its complete device
+# list here so new desktop/federation options cannot silently enter an evaluation.
+if [[ $NAME == eval-* ]]; then
+  [[ $NAME =~ ^eval-[a-z0-9]+(-[a-z0-9]+)*$ ]] || die "invalid evaluation guest name"
+  for option in FED_NIC SLIRP_NET BOOT_DATA_DISK BOOT_SHARE_RO BOOT_DISK BOOT_SEED VM_VGA; do
+    [[ -z ${!option:-} ]] || die "$option is prohibited for an evaluation guest"
+  done
+  umask 077
+  RUNDIR="$(vm_rundir "$NAME")"
+  DISK="$(vm_overlay "$NAME")"
+  SEED="$RUNDIR/seed.iso"
+  [[ $RUNDIR != *,* && ! -L $RUNDIR && -O $RUNDIR && $(stat -c %a "$RUNDIR") == 700 ]] ||
+    die "evaluation requires a private guest directory"
+  [[ -f $BASE_IMG && -f $SEED && ! -L $SEED ]] || die "missing evaluation base image or seed"
+  [[ ! -e $DISK && ! -L $DISK ]] || die "evaluation requires a fresh overlay"
+  mkdir "$RUNDIR/boot-claimed" || die "evaluation guest already used"
+  qemu-img create -q -f qcow2 -F qcow2 -b "$BASE_IMG" "$DISK" 24G
+  ports="$(vm_ports_allocate "$NAME")" || die "could not allocate evaluation SSH port"
+  read -r ssh_port _ <<<"$ports"
+  [[ $ssh_port =~ ^[0-9]+$ ]] || die "invalid evaluation SSH port"
+  run_testvm_scoped "$NAME" "$VM_RAM_MB" qemu-system-x86_64 \
+    -name "papercusp-testvm-$NAME" -no-user-config -nodefaults \
+    -machine q35,accel=kvm -cpu host -m "$VM_RAM_MB" -smp "$VM_CPUS" \
+    -drive "if=virtio,format=qcow2,file=$DISK" \
+    -drive "if=virtio,format=raw,readonly=on,file=$SEED" \
+    -netdev "user,id=net0,restrict=on,ipv6=off,hostfwd=tcp:127.0.0.1:$ssh_port-:22" \
+    -device virtio-net-pci,netdev=net0 -display none -monitor none \
+    -serial "file:$(vm_serial "$NAME")" -pidfile "$(vm_pidfile "$NAME")" -daemonize
+  exit
+fi
+
 RUNDIR="$(vm_rundir "$NAME")"; mkdir -p "$RUNDIR"
 DISK="${BOOT_DISK:-$(vm_overlay "$NAME")}"
 [ -f "$DISK" ] || die "boot disk not found: $DISK"

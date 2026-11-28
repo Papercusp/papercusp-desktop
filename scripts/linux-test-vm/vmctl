@@ -130,7 +130,7 @@ require_federation_launch_context() {
 cmd_up() {
   local name="${1:-clean}"
   require_federation_boot_context "$name"
-  ensure_overlay "$name"
+  [[ $name == eval-* ]] || ensure_overlay "$name"
   bash "$SELF_DIR/boot-vm.sh" "$name"
   wait_ssh "$name" 180 || warn "SSH not up yet — check 'vmctl status $name' / $(vm_serial "$name")"
 }
@@ -151,6 +151,7 @@ cmd_down() {
 
 cmd_reset() {
   local name="${1:-clean}"
+  [[ $name != eval-* ]] || die "evaluation guests are single-use; create a fresh guest"
   cmd_down "$name"
   local ov; ov="$(vm_overlay "$name")"
   rm -f "$ov"
