@@ -71,7 +71,9 @@ function extractGuard() {
   // all), so the block is anchored on the stray scan itself.
   const start = full.indexOf('_stray_caches=$(find');
   assert.notEqual(start, -1, 'could not find the stray-.cache guard in the script');
-  const end = full.indexOf('# EI-200 epilogue', start);
+  // The mem0ai smoke check requires an installed bundle. This fixture supplies
+  // the staged model directories used by the cache and model guards above it.
+  const end = full.indexOf('# mem0ai is resolved by name at run time', start);
   assert.notEqual(end, -1, 'could not find the end of the stray-.cache guard block');
   return full.slice(start, end);
 }
